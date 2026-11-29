@@ -1,5 +1,4 @@
 ﻿using System.Globalization;
-using System.Runtime.InteropServices;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Cvars;
@@ -25,7 +24,8 @@ public class EventCollector
     // Each player's shots; sent beside the events, not as one.
     private readonly Dictionary<string, List<ShotInfo>> _shots = new();
 
-    // CMsgTEFireBullets
+    // The shot message: its id is asked by name, this is the id it has had and the fallback.
+    private const string FireBulletsMessageName = "CMsgTEFireBullets";
     private const int FireBulletsMessageId = 452;
     public Guid MatchId { get; private set; }
 
@@ -74,7 +74,7 @@ public class EventCollector
         plugin.RegisterEventHandler<EventHostageStopsFollowing>((e, info) => OnHostageEvent(e, info));
 
         plugin.RegisterEventHandler<EventWeaponFire>(OnWeaponFire);
-        plugin.HookUserMessage(FireBulletsMessageId, OnFireBullets);
+        plugin.HookUserMessage(FindFireBulletsId(), OnFireBullets);
 
         plugin.RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
         plugin.RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
@@ -86,6 +86,26 @@ public class EventCollector
 
         plugin.RegisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
         plugin.RegisterEventHandler<EventPlayerConnectFull>(OnPlayerConnectFull);
+    }
+
+    private int FindFireBulletsId()
+    {
+        try
+        {
+            var id = UserMessage.FindIdByName(FireBulletsMessageName);
+            if (id > 0)
+            {
+                if (id != FireBulletsMessageId)
+                    _logger.LogInformation("Shot message {Name} has id {Id}", FireBulletsMessageName, id);
+                return id;
+            }
+        }
+        catch
+        {
+            // the fallback it is
+        }
+
+        return FireBulletsMessageId;
     }
 
     public void SetMatchId(Guid matchId)
@@ -258,7 +278,7 @@ public class EventCollector
 
         _events.Add(CreateEvent(e.EventName,
             new KeyValuePair { Key = "userid", Value = UserRef(e.Get<CCSPlayerController>("userid")) },
-            new KeyValuePair { Key = "site", Value = e.Get<short>("site").ToString() }
+            new KeyValuePair { Key = "site", Value = e.Get<int>("site").ToString() }
         ));
 
         return HookResult.Continue;
@@ -271,7 +291,7 @@ public class EventCollector
 
         _events.Add(CreateEvent(e.EventName,
             new KeyValuePair { Key = "userid", Value = UserRef(e.Get<CCSPlayerController>("userid")) },
-            new KeyValuePair { Key = "hostage", Value = e.Get<short>("hostage").ToString() }
+            new KeyValuePair { Key = "hostage", Value = e.Get<int>("hostage").ToString() }
         ));
 
         return HookResult.Continue;
@@ -293,23 +313,40 @@ public class EventCollector
     // The game announces every shot with this message: where it was fired from and at which angles.
     private HookResult OnFireBullets(UserMessage message)
     {
-        if (!_shouldCollect)
+        if (!_shouldCollect || _shotReadOff)
             return HookResult.Continue;
 
         try
         {
+            // once: a game update that gives the id to another message turns the shots off
+            if (!_shotMessageChecked)
+            {
+                _shotMessageChecked = true;
+                var name = message.Name;
+                if (!name.Contains("FireBullets", StringComparison.OrdinalIgnoreCase))
+                {
+                    _shotReadOff = true;
+                    _logger.LogWarning("Message {Id} is {Name}, not the shot message: shots are no longer sent",
+                        message.Id, name);
+                    return HookResult.Continue;
+                }
+            }
+
             // an entity handle: the low 15 bits are the entity index
             var pawn = Utilities.GetEntityFromIndex<CCSPlayerPawn>((int)(message.ReadUInt("player") & 0x7FFF));
-            // JSON has no infinity or NaN
-            if (pawn is { IsValid: true, DesignerName: "player" } &&
-                pawn.Controller.Value?.As<CCSPlayerController>() is { IsValid: true, IsBot: false } player &&
-                ReadShotInfo(message) is { } shot && shot.Origin.All(float.IsFinite) && shot.Angles.All(float.IsFinite))
-            {
-                var steamId = player.SteamID.ToString();
-                if (!_shots.TryGetValue(steamId, out var shots))
-                    _shots[steamId] = shots = [];
+            if (pawn is not { IsValid: true, DesignerName: "player" } ||
+                pawn.Controller.Value?.As<CCSPlayerController>() is not { IsValid: true, IsBot: false } player)
+                return HookResult.Continue;
+
+            var steamId = player.SteamID.ToString();
+            if (!_shots.TryGetValue(steamId, out var shots))
+                _shots[steamId] = shots = [];
+            // a round (or deathmatch piece) holds this many shots of a player, the ones after are left out
+            if (shots.Count >= _plugin.Config.MaxShotsPerPlayer)
+                return HookResult.Continue;
+
+            if (ReadShotInfo(message.DebugString) is { } shot)
                 shots.Add(shot);
-            }
         }
         catch
         {
@@ -319,70 +356,28 @@ public class EventCollector
         return HookResult.Continue;
     }
 
-    // CounterStrikeSharp reads no field of a message inside the message (origin and angles are such), so they are read
-    // from the message's memory. The plugin's UserMessage starts with the pointer to the game's message
-    // (CNetMessagePB); in it the protobuf message follows the 0x30 bytes of CNetMessage and has the pointers to its
-    // origin at 0x18 and its angles at 0x20, each with x, y and z from 0x18.
-    private const int ProtobufOffset = 0x30;
-    private const int OriginOffset = 0x18;
-    private const int AnglesOffset = 0x20;
-    private const int VectorOffset = 0x18;
-
-    // Before the first read is trusted it is compared with the message as text once: a game update that moves the
-    // fields turns the reads off instead of sending wrong shots.
-    private bool _shotReadChecked;
+    // CounterStrikeSharp reads no field of a message inside the message (origin and angles are such). They are taken
+    // from the message as text and not from its memory: a game update that moves the fields then costs the shots, where
+    // a read at the old place could take the server down (an access violation is not caught).
+    private bool _shotMessageChecked;
     private bool _shotReadOff;
 
-    private ShotInfo? ReadShotInfo(UserMessage message)
+    // Null when origin or angles are not in the text or hold no finite number (JSON has no infinity or NaN).
+    private static ShotInfo? ReadShotInfo(string text)
     {
-        if (_shotReadOff)
+        if (VectorFromText(text, "origin {", "\norigin {") is not { } origin ||
+            VectorFromText(text, "angles {", "\nangles {") is not { } angles)
             return null;
-
-        var netMessage = Marshal.ReadIntPtr(message.Handle);
-        if (netMessage == IntPtr.Zero)
-            return null;
-        var shot = new ShotInfo
-        {
-            Origin = ReadVector(Marshal.ReadIntPtr(netMessage, ProtobufOffset + OriginOffset)),
-            Angles = ReadVector(Marshal.ReadIntPtr(netMessage, ProtobufOffset + AnglesOffset))
-        };
-        if (_shotReadChecked)
-            return shot;
-
-        // a shot whose text has no number to compare with (inf, nan) is left to the next one
-        if (FirstAngleFromText(message.DebugString) is not { } expected)
-            return null;
-        if (MathF.Abs(shot.Angles[0] - expected) > 1e-3f * MathF.Max(1, MathF.Abs(expected)))
-        {
-            _shotReadOff = true;
-            _logger.LogWarning("Shot angles read {Read} but the message says {Expected}: shots are no longer sent",
-                shot.Angles[0], expected);
-            return null;
-        }
-
-        _shotReadChecked = true;
-        return shot;
+        return new ShotInfo { Origin = origin, Angles = angles };
     }
 
-    // x, y and z of a vector or angles message; all 0 when the message has none.
-    private static float[] ReadVector(IntPtr vector)
-    {
-        if (vector == IntPtr.Zero)
-            return [0, 0, 0];
-        return
-        [
-            BitConverter.Int32BitsToSingle(Marshal.ReadInt32(vector, VectorOffset)),
-            BitConverter.Int32BitsToSingle(Marshal.ReadInt32(vector, VectorOffset + 4)),
-            BitConverter.Int32BitsToSingle(Marshal.ReadInt32(vector, VectorOffset + 8))
-        ];
-    }
+    private static readonly string[] AxisLabels = ["x: ", "y: ", "z: "];
 
-    // The message as text: "angles {", then "x: <value>" among its lines; a value of 0 is left out there. Null when
-    // the text has no angles or the value is no number.
-    private static float? FirstAngleFromText(string text)
+    // x, y and z of a vector in the message as text: "origin {", then lines like "x: <value>" up to "}". An axis
+    // without a line is 0.
+    private static float[]? VectorFromText(string text, string open, string openOnNewLine)
     {
-        const string open = "angles {";
-        var start = text.StartsWith(open, StringComparison.Ordinal) ? 0 : text.IndexOf("\n" + open, StringComparison.Ordinal);
+        var start = text.StartsWith(open, StringComparison.Ordinal) ? 0 : text.IndexOf(openOnNewLine, StringComparison.Ordinal);
         if (start < 0)
             return null;
         var end = text.IndexOf('}', start);
@@ -390,14 +385,22 @@ public class EventCollector
             return null;
 
         var block = text.AsSpan(start, end - start);
-        var x = block.IndexOf("x: ", StringComparison.Ordinal);
-        if (x < 0)
-            return 0;
-        var value = block[(x + 3)..];
-        var lineEnd = value.IndexOfAny('\r', '\n');
-        if (lineEnd >= 0)
-            value = value[..lineEnd];
-        return float.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var angle) ? angle : null;
+        var vector = new float[3];
+        for (var axis = 0; axis < 3; axis++)
+        {
+            var at = block.IndexOf(AxisLabels[axis], StringComparison.Ordinal);
+            if (at < 0)
+                continue;
+            var value = block[(at + 3)..];
+            var lineEnd = value.IndexOfAny('\r', '\n');
+            if (lineEnd >= 0)
+                value = value[..lineEnd];
+            if (!float.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out vector[axis]) ||
+                !float.IsFinite(vector[axis]))
+                return null;
+        }
+
+        return vector;
     }
 
     private HookResult OnPlayerSpawn(EventPlayerSpawn e, GameEventInfo info)

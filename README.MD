@@ -1,6 +1,6 @@
 ![Copyright ev0lve Digital](https://img.shields.io/badge/Copyright-ev0lve%20Digital-blue)
 
-# [HvH.gg](https://hvh.gg) CS2 Stats Tracker (1.10.0)
+# [HvH.gg](https://hvh.gg) CS2 Stats Tracker (1.10.1)
 
 Our CS2 Stats tracker plugin enables stats tracking for all players on a server.
 
@@ -33,10 +33,11 @@ Servers without this plugin are visited by the HvH.gg scout bot, which joins to 
    // do not change these
    "APIUrl": "https://hvh.gg/api/",
    "DeathmatchSegmentSeconds": 60,
+   "MaxShotsPerPlayer": 1000,
    "RetryQueueSize": 500,
    "RetryMaxAgeMinutes": 300,
    "RetryMaxDelaySeconds": 300,
-   "ConfigVersion": 2
+   "ConfigVersion": 3
 }
 ```
 

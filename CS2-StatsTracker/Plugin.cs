@@ -16,7 +16,7 @@ namespace CS2_StatsTracker;
 public class StatsTracker : BasePlugin, IPluginConfig<Cs2StatsTrackerConfig>
 {
     public override string ModuleName => "HvH.gg - Stats Tracker";
-    public override string ModuleVersion => "1.10.0";
+    public override string ModuleVersion => "1.10.1";
     public override string ModuleAuthor => "imi-tat0r";
     public override string ModuleDescription => "HvH.gg Stats Tracker for CS2";
     private const string ModuleShortName = "StatsTracker";
@@ -106,9 +106,10 @@ public class Cs2StatsTrackerServiceCollection : IPluginServiceCollection<StatsTr
         
         serviceCollection.AddHttpClient();
         
+        // CounterStrikeSharp's logger already writes to the console. Without this every request is a line there.
         serviceCollection.AddLogging(options =>
         {
-            options.AddConsole();
+            options.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
         });
     }
 }
@@ -125,6 +126,9 @@ public class Cs2StatsTrackerConfig : BasePluginConfig
     // a deathmatch is sent in pieces of this many seconds (at least 10)
     [JsonPropertyName("DeathmatchSegmentSeconds")] public int DeathmatchSegmentSeconds { get; set; } = 60;
 
+    // shots of one player kept per round or deathmatch piece, the ones after are left out
+    [JsonPropertyName("MaxShotsPerPlayer")] public int MaxShotsPerPlayer { get; set; } = 1000;
+
     // unsent rounds kept for retrying; past the size the oldest goes, past the age a round is dropped (the API stops
     // recognising a round it already counted after 6 hours)
     [JsonPropertyName("RetryQueueSize")] public int RetryQueueSize { get; set; } = 500;
@@ -133,5 +137,5 @@ public class Cs2StatsTrackerConfig : BasePluginConfig
     // the pause between tries grows from 5 seconds up to this
     [JsonPropertyName("RetryMaxDelaySeconds")] public int RetryMaxDelaySeconds { get; set; } = 300;
 
-    [JsonPropertyName("ConfigVersion")] public override int Version { get; set; } = 2;
+    [JsonPropertyName("ConfigVersion")] public override int Version { get; set; } = 3;
 }
